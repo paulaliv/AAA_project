@@ -179,11 +179,11 @@ class GraphEncoder_Tissue(nn.Module):
             hidden_dim,
             hidden_dim
         )
-        self.mlp = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim)
-        )
+        # self.mlp = nn.Sequential(
+        #     nn.Linear(hidden_dim, hidden_dim),
+        #     nn.ReLU(),
+        #     nn.Linear(hidden_dim, hidden_dim)
+        # )
 
         # self.conv1 = GCNConv(
         #     1,
@@ -197,13 +197,13 @@ class GraphEncoder_Tissue(nn.Module):
 
         # self.pool = global_mean_pool
 
-        self.pool = GlobalAttention(
-            gate_nn=nn.Sequential(
-                nn.Linear(hidden_dim,32),
-                nn.ReLU(),
-                nn.Linear(32,1)
-            )
-        )
+        # self.pool = GlobalAttention(
+        #     gate_nn=nn.Sequential(
+        #         nn.Linear(hidden_dim,32),
+        #         nn.ReLU(),
+        #         nn.Linear(32,1)
+        #     )
+        # )
 
 
     def forward(self,x,edge_index,batch):
@@ -225,15 +225,15 @@ class GraphEncoder_Tissue(nn.Module):
         x = torch.relu(x)
 
 
-        x = self.pool(
-            x,
-            batch
-        )
-
-        # x = global_mean_pool(
+        # x = self.pool(
         #     x,
         #     batch
         # )
+
+        x = global_mean_pool(
+            x,
+            batch
+        )
 
         #x = self.mlp(x)
 
@@ -256,14 +256,14 @@ class GraphEncoder_Plasma(nn.Module):
                     )
 
 
-
-        self.pool = GlobalAttention(
-            gate_nn=nn.Sequential(
-                nn.Linear(hidden_dim,32),
-                nn.ReLU(),
-                nn.Linear(32,1)
-            )
-        )
+        #
+        # self.pool = GlobalAttention(
+        #     gate_nn=nn.Sequential(
+        #         nn.Linear(hidden_dim,32),
+        #         nn.ReLU(),
+        #         nn.Linear(32,1)
+        #     )
+        # )
 
 
 
@@ -284,12 +284,12 @@ class GraphEncoder_Plasma(nn.Module):
 
         x = torch.relu(x)
 
-        x = self.pool(x, batch)
+        # x = self.pool(x, batch)
 
-        # x = global_mean_pool(
-        #     x,
-        #     batch
-        # )
+        x = global_mean_pool(
+            x,
+            batch
+        )
         #x= self.mlp(x)
 
         return x
@@ -1114,7 +1114,6 @@ def training_loop():
                     plasma.batch
                 )
 
-
                 tissue_emb_1 = F.normalize(tissue_emb, dim=1)
                 plasma_emb_1 = F.normalize(plasma_emb, dim=1)
 
@@ -1126,6 +1125,7 @@ def training_loop():
                     dtype=torch.bool,
                     device=tissue_sim.device
                 )
+
                 mask_cross =~torch.eye(
                     cross_sim.size(0),
                     dtype=torch.bool,
@@ -1557,7 +1557,7 @@ def training_loop():
     plt.tight_layout()
 
     plt.savefig(
-        f"training_plots/baseline/shared_loss.png",
+        f"training_plots/baseline/shared_loss_mean_pooling.png",
         dpi=300
     )
 
@@ -1587,7 +1587,7 @@ def training_loop():
     plt.tight_layout()
 
     plt.savefig(
-        f"training_plots/baseline/retrieval_acc.png",
+        f"training_plots/baseline/retrieval_acc_mean_pooling.png",
         dpi=300
     )
 

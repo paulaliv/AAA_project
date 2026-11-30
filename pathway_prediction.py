@@ -7,7 +7,7 @@ import torch.nn as nn
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 from torch.utils.data import Dataset
 
-from torch_geometric.nn import SAGEConv
+from torch_geometric.nn import SAGEConv, global_mean_pool
 from torch_geometric.nn import GlobalAttention
 
 from torch_geometric.loader import DataLoader
@@ -35,8 +35,37 @@ plasma_dict = {
 tissue_pathway_scores = pd.read_csv('PR80_30/tissue_pathway_scores.csv')
 target_pathway_names = ['REACTOME_EXTRACELLULAR_MATRIX_ORGANIZATION', 'REACTOME_DEGRADATION_OF_THE_EXTRACELLULAR_MATRIX', 'REACTOME_INTEGRIN_CELL_SURFACE_INTERACTIONS',
                    'REACTOME_NON_INTEGRIN_MEMBRANE_ECM_INTERACTIONS']
+target_pathway_names = ['REACTOME_EXTRACELLULAR_MATRIX_ORGANIZATION']
+
 tissue_pathway_scores = tissue_pathway_scores.set_index('Name')
 target_pathway_scores = tissue_pathway_scores[target_pathway_names]
+import seaborn as sns
+import matplotlib.pyplot as plt
+import numpy as np
+
+# # Calculate correlations
+# correlation_matrix = target_pathway_scores.corr(method='pearson')
+#
+# # Plot
+# plt.figure(figsize=(9, 7))
+#
+# sns.heatmap(
+#     correlation_matrix,
+#     annot=True,
+#     fmt='.2f',
+#     cmap='coolwarm',
+#     vmin=-1,
+#     vmax=1,
+#     center=0,
+#     square=True,
+#     linewidths=0.5
+# )
+#
+# plt.title('Correlation between tissue pathway scores')
+# plt.xticks(rotation=45, ha='right')
+# plt.yticks(rotation=0)
+# plt.tight_layout()
+# plt.show()
 
 patients = np.array(sorted(
     set(plasma_dict.keys()) &
@@ -128,13 +157,13 @@ class GraphEncoder_Plasma(nn.Module):
 
 
 
-        self.pool = GlobalAttention(
-            gate_nn=nn.Sequential(
-                nn.Linear(hidden_dim,32),
-                nn.ReLU(),
-                nn.Linear(32,1)
-            )
-        )
+        # self.pool = GlobalAttention(
+        #     gate_nn=nn.Sequential(
+        #         nn.Linear(hidden_dim,32),
+        #         nn.ReLU(),
+        #         nn.Linear(32,1)
+        #     )
+        # )
 
 
 
@@ -155,31 +184,15 @@ class GraphEncoder_Plasma(nn.Module):
 
         x = torch.relu(x)
 
-        x = self.pool(x, batch)
+        # x = self.pool(x, batch)
 
-        # x = global_mean_pool(
-        #     x,
-        #     batch
-        # )
+        x = global_mean_pool(
+            x,
+            batch
+        )
         #x= self.mlp(x)
 
         return x
-
-class ProjectionHead_Shared(nn.Module):
-
-    def __init__(self):
-        super().__init__()
-
-        self.net = nn.Sequential(
-            nn.Linear(64,64),
-            nn.ReLU(),
-            nn.Linear(64,32)
-        )
-
-
-    def forward(self,x):
-        return self.net(x)
-
 
 class Tissue_Pathway_Predictor(nn.Module):
     def __init__(self,
@@ -190,8 +203,8 @@ class Tissue_Pathway_Predictor(nn.Module):
         # self.projector = projector
 
         # Freeze pretrained modules
-        self.encoder.requires_grad_(False)
-        self.encoder.conv2.requires_grad_(True)
+        # self.encoder.requires_grad_(False)
+        # self.encoder.conv2.requires_grad_(True)
 
         # self.projector.requires_grad_(False)
 
@@ -199,7 +212,7 @@ class Tissue_Pathway_Predictor(nn.Module):
             nn.Linear(64, 64),
             nn.ReLU(),
             nn.Dropout(0.2),
-            nn.Linear(64, 4)
+            nn.Linear(64, 1)
         )
 
     def forward(self,plasma):
@@ -213,11 +226,12 @@ class Tissue_Pathway_Predictor(nn.Module):
         # in the frozen pretrained modules.
         super().train(mode)
         # Keep frozen layers in evaluation mode
-        self.encoder.conv1.eval()
-        self.encoder.pool.eval()
+        # self.encoder.conv1.eval()
+        # self.encoder.pool.eval()
 
         # Allow conv2 to follow training mode
-        self.encoder.conv2.train(mode)
+        # self.encoder.conv2.train(mode)
+        self.encoder.train(mode)
         # self.encoder.eval()
         # self.projector.eval()
         return self
@@ -307,13 +321,13 @@ def training_loop():
             drop_last=False
         )
         plasma_encoder = GraphEncoder_Plasma()
-        plasma_encoder.load_state_dict(
-            torch.load(
-                f'best_plasma_encoder_{fold}.pt',
-                map_location=device,
-                weights_only=True
-            )
-        )
+        # plasma_encoder.load_state_dict(
+        #     torch.load(
+        #         f'best_plasma_encoder_{fold}.pt',
+        #         map_location=device,
+        #         weights_only=True
+        #     )
+        # )
 
         # projector = ProjectionHead_Shared()
         # projector.load_state_dict(
@@ -338,7 +352,7 @@ def training_loop():
                 "params": predictor.predictor.parameters(),
                 "lr": 1e-4
             }
-        ], weight_decay=1e-4)
+        ], weight_decay=3e-5)
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
             optimizer,
             mode="min",
@@ -346,7 +360,7 @@ def training_loop():
             patience=3
         )
 
-        epochs = 100
+        epochs = 80
         best_val_loss = float("inf")
         best_val_preds = None
         best_val_targets = None
@@ -361,6 +375,7 @@ def training_loop():
                 pred = predictor(plasma)
 
                 pred = pred.reshape_as(target)
+
 
                 loss = criterion(pred, target)
                 loss.backward()
@@ -382,6 +397,8 @@ def training_loop():
             with torch.no_grad():
                 for plasma, patient_ids, target in val_loader:
                     pred = predictor(plasma).reshape_as(target)
+                    # print(f'Val Pred shape: {pred.shape}')
+                    # print(f'Val Target shape: {target.shape}')
 
                     val_batch_losses.append(
                         criterion(pred, target).item()
@@ -418,7 +435,45 @@ def training_loop():
                     f"Train MSE: {epoch_train_loss:.4f} | "
                     f"Val MSE: {epoch_val_loss:.4f} | "
                     f"LR: {optimizer.param_groups[0]['lr']:.2e}"
-                )
+
+                    )
+                val_targets_np = np.concatenate(val_targets, axis=0)
+                val_preds_np = np.concatenate(val_preds, axis=0)
+
+                for j, pathway in enumerate(target_pathway_names):
+
+                    y_true = val_targets_np[:, j]
+                    # print(f'Number of val samples: {y_true.shape[0]}')
+                    # y_pred = val_preds_np[:, j]
+                    #
+                    # print(f"\n{pathway}")
+                    # print("Standard deviation:", np.std(y_true))
+                    # print('Unique values pred',  np.unique(y_pred))
+                    # print('Standard deviation', np.std(y_pred))
+
+                    mae = mean_absolute_error(
+                        val_targets_np[:, j], val_preds_np[:, j]
+                    )
+
+                    rmse = np.sqrt(mean_squared_error(
+                        val_targets_np[:, j], val_preds_np[:, j]
+                    ))
+
+                    r2 = r2_score(
+                        val_targets_np[:, j], val_preds_np[:, j]
+                    )
+
+                    mse = mean_squared_error(
+                        val_targets_np[:, j], val_preds_np[:, j]
+                    )
+
+                    print(
+                        f"  {pathway} | "
+                        f"MAE: {mae:.4f} | "
+                        f"RMSE: {rmse:.4f} | "
+                        f"R2: {r2:.4f} | "
+                        f"MSE: {mse:.4f}"
+                    )
         print(f"Best validation MSE: {best_val_loss:.4f}")
         #
         # best_val_preds_original = y_scaler.inverse_transform(

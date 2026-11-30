@@ -123,11 +123,11 @@ class GraphEncoder_Tissue(nn.Module):
             hidden_dim,
             hidden_dim
         )
-        self.mlp = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim)
-        )
+        # self.mlp = nn.Sequential(
+        #     nn.Linear(hidden_dim, hidden_dim),
+        #     nn.ReLU(),
+        #     nn.Linear(hidden_dim, hidden_dim)
+        # )
 
         # self.conv1 = GCNConv(
         #     1,
@@ -140,14 +140,14 @@ class GraphEncoder_Tissue(nn.Module):
         # )
 
         # self.pool = global_mean_pool
-
-        self.pool = GlobalAttention(
-            gate_nn=nn.Sequential(
-                nn.Linear(hidden_dim,32),
-                nn.ReLU(),
-                nn.Linear(32,1)
-            )
-        )
+        #
+        # self.pool = GlobalAttention(
+        #     gate_nn=nn.Sequential(
+        #         nn.Linear(hidden_dim,32),
+        #         nn.ReLU(),
+        #         nn.Linear(32,1)
+        #     )
+        # )
 
 
     def forward(self,x,edge_index,batch):
@@ -169,15 +169,15 @@ class GraphEncoder_Tissue(nn.Module):
         x = torch.relu(x)
 
 
-        x = self.pool(
-            x,
-            batch
-        )
-
-        # x = global_mean_pool(
+        # x = self.pool(
         #     x,
         #     batch
         # )
+
+        x = global_mean_pool(
+            x,
+            batch
+        )
 
         #x = self.mlp(x)
 

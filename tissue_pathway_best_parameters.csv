@@ -1,0 +1,21 @@
+model,fold,best_params,inner_cv_score
+Ridge,0,{'regressor__model__alpha': np.float64(0.0031622776601683794)},0.27662166953086853
+PLS,0,{'model__n_components': 10},0.2764194880302794
+ElasticNet,0,"{'regressor__model__estimator__alpha': np.float64(2.1544346900318843), 'regressor__model__estimator__l1_ratio': 0.1}",0.1159018874168396
+Mean baseline,0,{},
+Ridge,1,{'regressor__model__alpha': np.float64(0.001)},0.6147611141204834
+PLS,1,{'model__n_components': 10},0.6147334427655617
+ElasticNet,1,"{'regressor__model__estimator__alpha': np.float64(0.003593813663804626), 'regressor__model__estimator__l1_ratio': 0.1}",0.5686303079128265
+Mean baseline,1,{},
+Ridge,2,{'regressor__model__alpha': np.float64(0.001)},0.5609820485115051
+PLS,2,{'model__n_components': 10},0.5607507057936959
+ElasticNet,2,"{'regressor__model__estimator__alpha': np.float64(0.003593813663804626), 'regressor__model__estimator__l1_ratio': 0.1}",0.5906526744365692
+Mean baseline,2,{},
+Ridge,3,{'regressor__model__alpha': np.float64(0.001)},0.5709534883499146
+PLS,3,{'model__n_components': 10},0.5709615291662893
+ElasticNet,3,"{'regressor__model__estimator__alpha': np.float64(0.001), 'regressor__model__estimator__l1_ratio': 0.1}",0.4301729053258896
+Mean baseline,3,{},
+Ridge,4,{'regressor__model__alpha': np.float64(0.001)},0.5883157700300217
+PLS,4,{'model__n_components': 10},0.5883044997973552
+ElasticNet,4,"{'regressor__model__estimator__alpha': np.float64(0.003593813663804626), 'regressor__model__estimator__l1_ratio': 0.1}",0.5836959332227707
+Mean baseline,4,{},
