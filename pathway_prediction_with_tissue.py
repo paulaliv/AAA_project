@@ -36,7 +36,7 @@ tissue_dict = {
 tissue_pathway_scores = pd.read_csv('PR80_30/tissue_pathway_scores.csv')
 target_pathway_names = ['REACTOME_EXTRACELLULAR_MATRIX_ORGANIZATION', 'REACTOME_DEGRADATION_OF_THE_EXTRACELLULAR_MATRIX', 'REACTOME_INTEGRIN_CELL_SURFACE_INTERACTIONS',
                    'REACTOME_NON_INTEGRIN_MEMBRANE_ECM_INTERACTIONS']
-target_pathway_names = ['REACTOME_INTEGRIN_CELL_SURFACE_INTERACTIONS']
+#target_pathway_names = ['REACTOME_INTEGRIN_CELL_SURFACE_INTERACTIONS']
 
 tissue_pathway_scores = tissue_pathway_scores.set_index('Name')
 target_pathway_scores = tissue_pathway_scores[target_pathway_names]
@@ -236,24 +236,122 @@ class Tissue_Pathway_Predictor(nn.Module):
         # self.encoder.eval()
         # self.projector.eval()
         return self
+def extract_embeddings(encoder, loader, device):
 
-def training_loop():
+    encoder.eval()
+
+    all_embeddings = []
+    all_targets = []
+    all_patient_ids = []
+
+    with torch.no_grad():
+
+        for tissue, patient_ids, targets in loader:
+
+            tissue = tissue.to(device)
+
+            embeddings = encoder(
+                tissue.x,
+                tissue.edge_index,
+                tissue.batch
+            )
+
+            all_embeddings.append(embeddings.cpu().numpy())
+            all_targets.append(targets.numpy())
+            all_patient_ids.extend(list(patient_ids))
+
+    X = np.concatenate(all_embeddings, axis=0)
+    y = np.concatenate(all_targets, axis=0)
+
+    return X, y, all_patient_ids
+
+def get_regression_models():
+
+    # Ridge regression
+    ridge = TransformedTargetRegressor(
+        regressor=Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scaler", StandardScaler()),
+            ("model", Ridge(solver="svd"))
+        ]),
+        transformer=StandardScaler()
+    )
+
+    ridge_params = {
+        "regressor__model__alpha": np.logspace(0, 5, 15)
+    }
+
+    # Elastic Net
+    elastic_net = TransformedTargetRegressor(
+        regressor=Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scaler", StandardScaler()),
+            ("model", MultiOutputRegressor(
+                ElasticNet(max_iter=50000, tol=1e-4)
+            ))
+        ]),
+        transformer=StandardScaler()
+    )
+
+    elastic_net_params = {
+        "regressor__model__estimator__alpha": np.logspace(-3, 2, 10),
+        "regressor__model__estimator__l1_ratio": [
+            0.1, 0.3, 0.5, 0.7, 0.9, 1.0
+        ]
+    }
+
+    return {
+        "Ridge": (ridge, ridge_params),
+        "ElasticNet": (elastic_net, elastic_net_params)
+    }
+def calculate_metrics(y_true, y_pred):
+
+    metrics = {
+        "MAE": mean_absolute_error(y_true, y_pred),
+        "RMSE": np.sqrt(mean_squared_error(y_true, y_pred)),
+        "R2": r2_score(y_true, y_pred)
+    }
+
+    # Correlations are undefined for constant arrays
+    if np.std(y_true) > 0 and np.std(y_pred) > 0:
+        metrics["Pearson"] = pearsonr(y_true, y_pred)[0]
+        metrics["Spearman"] = spearmanr(y_true, y_pred).statistic
+    else:
+        metrics["Pearson"] = np.nan
+        metrics["Spearman"] = np.nan
+
+    return metrics
+
+def training_loop_1():
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
+    # Store out-of-fold predictions separately for each model
+    model_names = ["Ridge", "ElasticNet", "Mean baseline"]
 
-    # Collect predictions once per patient, out of fold
-    oof_predictions = {}
+    oof_predictions = {
+        model: {} for model in model_names
+    }
+
     oof_actuals = {}
+
     fold_metrics = []
-    history = []
+    best_params = []
+
+    regression_models = get_regression_models()
+
+    # --------------------------------------------------
+    # OUTER CROSS-VALIDATION
+    # --------------------------------------------------
 
     for fold in range(5):
+
         split = fold_splits[str(fold)]
 
-        print(f"\nFold {fold}/5")
+        print(f"\n{'=' * 60}")
+        print(f"Fold {fold + 1}/5")
+        print(f"{'=' * 60}")
 
-        train_losses = []
-        val_losses = []
         train_patients = [
             p for p in split["train_patients"]
             if p in patients
@@ -263,38 +361,35 @@ def training_loop():
             p for p in split["val_patients"]
             if p in patients
         ]
+
         print(
-            f"Fold {fold}: train={len(train_patients)}, "
-            f"val={len(val_patients)}"
+            f"Train patients: {len(train_patients)} | "
+            f"Validation patients: {len(val_patients)}"
         )
-        #### Scale target
 
-        # from sklearn.preprocessing import StandardScaler
-        #
-        # # Extract targets for this fold, preserving patient ID strings
-        # y_train = tissue_pathway_scores.loc[
-        #     train_patients, target_pathway_names
-        # ].to_numpy(dtype=np.float32)
-        #
-        # y_val = tissue_pathway_scores.loc[
-        #     val_patients, target_pathway_names
-        # ].to_numpy(dtype=np.float32)
-        #
-        # # Fit only on training targets
-        # y_scaler = StandardScaler()
-        # y_train_scaled = y_scaler.fit_transform(y_train)
-        # y_val_scaled = y_scaler.transform(y_val)
-        #
-        # # Create a fold-specific mapping of scaled targets
-        # scaled_pathway_scores = pd.DataFrame(
-        #     np.concatenate([y_train_scaled, y_val_scaled], axis=0),
-        #     index=train_patients + val_patients,
-        #     columns=target_pathway_names
-        # )
+        # --------------------------------------------------
+        # LOAD THE FOLD-SPECIFIC PRETRAINED ENCODER
+        # --------------------------------------------------
 
-        # print("Train unique:", len(set(train_patients)))
-        # print("Val unique:", len(set(val_patients)))
-        # print("Overlap:", len(set(train_patients) & set(val_patients)))
+        tissue_encoder = GraphEncoder_Tissue()
+
+        tissue_encoder.load_state_dict(
+            torch.load(
+                f"best_plasma_encoder_{fold}.pt",
+                map_location=device,
+                weights_only=True
+            )
+        )
+
+        tissue_encoder = tissue_encoder.to(device)
+
+        # Freeze the entire encoder
+        tissue_encoder.requires_grad_(False)
+        tissue_encoder.eval()
+
+        # --------------------------------------------------
+        # CREATE DATA LOADERS
+        # --------------------------------------------------
 
         train_dataset = GetData(
             train_patients,
@@ -305,13 +400,14 @@ def training_loop():
         val_dataset = GetData(
             val_patients,
             tissue_dict,
-           target_pathway_scores
+            target_pathway_scores
         )
 
+        # No shuffling: preserve patient order
         train_loader = DataLoader(
             train_dataset,
             batch_size=16,
-            shuffle=True,
+            shuffle=False,
             drop_last=False
         )
 
@@ -321,294 +417,628 @@ def training_loop():
             shuffle=False,
             drop_last=False
         )
-        tissue_encoder = GraphEncoder_Tissue()
-        tissue_encoder.load_state_dict(
-            torch.load(
-                f'best_plasma_encoder_{fold}.pt',
-                map_location=device,
-                weights_only=True
+
+        # --------------------------------------------------
+        # EXTRACT FROZEN EMBEDDINGS
+        # --------------------------------------------------
+
+        X_train, y_train, train_ids = extract_embeddings(
+            tissue_encoder,
+            train_loader,
+            device
+        )
+
+        X_val, y_val, val_ids = extract_embeddings(
+            tissue_encoder,
+            val_loader,
+            device
+        )
+
+        print("Training embedding shape:", X_train.shape)
+        print("Validation embedding shape:", X_val.shape)
+
+        # Check that the extracted patient order is correct
+        assert train_ids == train_patients
+        assert val_ids == val_patients
+
+        # Store actual validation targets
+        for patient, actual in zip(val_ids, y_val):
+            oof_actuals[str(patient)] = actual
+
+        # --------------------------------------------------
+        # INNER CROSS-VALIDATION
+        # --------------------------------------------------
+
+        inner_cv = KFold(
+            n_splits=4,
+            shuffle=True,
+            random_state=42 + fold
+        )
+
+        inner_splits = list(inner_cv.split(X_train))
+
+        # --------------------------------------------------
+        # RIDGE AND ELASTIC NET
+        # --------------------------------------------------
+
+        for model_name, (model, param_grid) in regression_models.items():
+
+            print(f"\nTraining {model_name}...")
+
+            search = GridSearchCV(
+                estimator=model,
+                param_grid=param_grid,
+                scoring="r2",
+                cv=inner_splits,
+                refit=True,
+                n_jobs=-1
             )
-        )
 
-        # projector = ProjectionHead_Shared()
-        # projector.load_state_dict(
-        #     torch.load(
-        #         f'best_shared_projector_{fold}.pt',
-        #         map_location=device,
-        #         weights_only=True
-        #     )
-        # )
+            search.fit(X_train, y_train)
 
-        predictor = Tissue_Pathway_Predictor(tissue_encoder).to(device)
+            val_predictions = search.predict(X_val)
 
-        criterion = nn.MSELoss()
+            # Ensure predictions have shape (n_patients, n_pathways)
+            val_predictions = np.asarray(val_predictions).reshape(
+                len(val_patients),
+                len(target_pathway_names)
+            )
 
-        # optimizer = torch.optim.Adam(predictor.predictor.parameters(), lr=1e-4)
-        optimizer = torch.optim.AdamW([
-            {
-                "params": predictor.encoder.conv2.parameters(),
-                "lr": 1e-5
-            },
-            {
-                "params": predictor.predictor.parameters(),
-                "lr": 1e-4
-            }
-        ], weight_decay=3e-5)
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer,
-            mode="min",
-            factor=0.5,
-            patience=3
-        )
+            print("Best parameters:", search.best_params_)
 
-        epochs = 60
-        best_val_loss = float("inf")
-        best_val_preds = None
-        best_val_targets = None
-        best_val_ids = None
-
-        for epoch in range(epochs):
-            train_batch_losses = []
-            predictor.train()
-            for tissue, patient, target in train_loader:
-                optimizer.zero_grad()
-
-                pred = predictor(tissue)
-
-                pred = pred.reshape_as(target)
-
-
-                loss = criterion(pred, target)
-                loss.backward()
-
-                optimizer.step()
-                train_batch_losses.append(loss.item())
-
-            epoch_train_loss = float(np.mean(train_batch_losses))
-            train_losses.append(epoch_train_loss)
-
-
-            ##### Validation
-
-            predictor.eval()
-            val_batch_losses = []
-            val_preds = []
-            val_targets = []
-            val_ids = []
-            with torch.no_grad():
-                for tissue, patient_ids, target in val_loader:
-                    pred = predictor(tissue).reshape_as(target)
-                    # print(f'Val Pred shape: {pred.shape}')
-                    # print(f'Val Target shape: {target.shape}')
-
-                    val_batch_losses.append(
-                        criterion(pred, target).item()
-                    )
-
-                    val_preds.append(pred.cpu().numpy())
-                    val_targets.append(target.cpu().numpy())
-                    val_ids.extend(list(patient_ids))
-
-                epoch_val_loss = float(np.mean(val_batch_losses))
-
-                scheduler.step(epoch_val_loss)
-
-            # Save best model using validation loss
-            if epoch_val_loss < best_val_loss:
-                best_val_loss = epoch_val_loss
-
-                # Save validation predictions from this best epoch
-                best_val_preds = np.concatenate(val_preds, axis=0)
-                best_val_targets = np.concatenate(val_targets, axis=0)
-                best_val_ids = list(val_ids)
-
-            history.append({
+            best_params.append({
                 "fold": fold,
-                "epoch": epoch + 1,
-                "train_loss": epoch_train_loss,
-                "val_loss": epoch_val_loss,
-                "lr": optimizer.param_groups[0]["lr"]
+                "model": model_name,
+                "best_params": search.best_params_,
+                "inner_cv_R2": search.best_score_
             })
 
-            if (epoch + 1) % 10 == 0 or epoch == 0:
+            # Store OOF predictions
+            for patient, prediction in zip(val_ids, val_predictions):
+                oof_predictions[model_name][str(patient)] = prediction
+
+            # Fold-level metrics
+            for j, pathway in enumerate(target_pathway_names):
+
+                metrics = calculate_metrics(
+                    y_val[:, j],
+                    val_predictions[:, j]
+                )
+
+                fold_metrics.append({
+                    "fold": fold,
+                    "model": model_name,
+                    "pathway": pathway,
+                    **metrics
+                })
+
                 print(
-                    f"Epoch {epoch + 1:03d}/{epochs} | "
-                    f"Train MSE: {epoch_train_loss:.4f} | "
-                    f"Val MSE: {epoch_val_loss:.4f} | "
-                    f"LR: {optimizer.param_groups[0]['lr']:.2e}"
+                    f"{pathway} | "
+                    f"R2: {metrics['R2']:.3f} | "
+                    f"RMSE: {metrics['RMSE']:.4f} | "
+                    f"MAE: {metrics['MAE']:.4f}"
+                )
 
-                    )
-                val_targets_np = np.concatenate(val_targets, axis=0)
-                val_preds_np = np.concatenate(val_preds, axis=0)
+        # --------------------------------------------------
+        # MEAN BASELINE
+        # --------------------------------------------------
 
-                for j, pathway in enumerate(target_pathway_names):
+        print("\nCalculating mean baseline...")
 
-                    y_true = val_targets_np[:, j]
-                    # print(f'Number of val samples: {y_true.shape[0]}')
-                    # y_pred = val_preds_np[:, j]
-                    #
-                    # print(f"\n{pathway}")
-                    # print("Standard deviation:", np.std(y_true))
-                    # print('Unique values pred',  np.unique(y_pred))
-                    # print('Standard deviation', np.std(y_pred))
+        # Predict the training-fold mean for each pathway
+        baseline_mean = np.mean(y_train, axis=0)
 
-                    mae = mean_absolute_error(
-                        val_targets_np[:, j], val_preds_np[:, j]
-                    )
+        baseline_predictions = np.tile(
+            baseline_mean,
+            (len(val_patients), 1)
+        )
 
-                    rmse = np.sqrt(mean_squared_error(
-                        val_targets_np[:, j], val_preds_np[:, j]
-                    ))
+        for patient, prediction in zip(val_ids, baseline_predictions):
+            oof_predictions["Mean baseline"][str(patient)] = prediction
 
-                    r2 = r2_score(
-                        val_targets_np[:, j], val_preds_np[:, j]
-                    )
-
-                    mse = mean_squared_error(
-                        val_targets_np[:, j], val_preds_np[:, j]
-                    )
-
-                    print(
-                        f"  {pathway} | "
-                        f"MAE: {mae:.4f} | "
-                        f"RMSE: {rmse:.4f} | "
-                        f"R2: {r2:.4f} | "
-                        f"MSE: {mse:.4f}"
-                    )
-        print(f"Best validation MSE: {best_val_loss:.4f}")
-        #
-        # best_val_preds_original = y_scaler.inverse_transform(
-        #     best_val_preds
-        # )
-        #
-        # best_val_targets_original = y_scaler.inverse_transform(
-        #     best_val_targets
-        # )
-        # Store this fold's out-of-fold predictions
-        for patient, actual, prediction in zip(
-                best_val_ids, best_val_targets, best_val_preds
-        ):
-            key = str(patient)
-            oof_actuals[key] = actual
-            oof_predictions[key] = prediction
-
-        # Fold-level metrics, per pathway
         for j, pathway in enumerate(target_pathway_names):
+
+            metrics = calculate_metrics(
+                y_val[:, j],
+                baseline_predictions[:, j]
+            )
+
             fold_metrics.append({
                 "fold": fold,
+                "model": "Mean baseline",
                 "pathway": pathway,
-                "MAE": mean_absolute_error(
-                    best_val_targets[:, j], best_val_preds[:, j]
-                ),
-                "RMSE": np.sqrt(mean_squared_error(
-                    best_val_targets[:, j], best_val_preds[:, j]
-                )),
-                "R2": r2_score(best_val_targets[:, j], best_val_preds[:, j]),
-                "MSE": mean_squared_error(
-                    best_val_targets[:, j], best_val_preds[:, j]
-                )
+                **metrics
             })
-        print(fold_metrics)
 
+            print(
+                f"{pathway} | "
+                f"R2: {metrics['R2']:.3f} | "
+                f"RMSE: {metrics['RMSE']:.4f} | "
+                f"MAE: {metrics['MAE']:.4f}"
+            )
 
+    # --------------------------------------------------
+    # OVERALL OUT-OF-FOLD METRICS
+    # --------------------------------------------------
 
-        # ---------------- Overall out-of-fold metrics ----------------
     metrics = []
 
-    for j, pathway in enumerate(target_pathway_names):
+    for model_name in model_names:
 
-        actual = np.array([
-            oof_actuals[str(p)][j] for p in patients
-        ])
-        predicted = np.array([
-            oof_predictions[str(p)][j] for p in patients
-        ])
+        for j, pathway in enumerate(target_pathway_names):
 
-        metrics.append({
-            "pathway": pathway,
-            "MAE": mean_absolute_error(actual, predicted),
-            "RMSE": np.sqrt(mean_squared_error(actual, predicted)),
-            "MSE": mean_squared_error(actual, predicted),
-            "R2": r2_score(actual, predicted)
-        })
+            actual = np.array([
+                oof_actuals[str(p)][j]
+                for p in patients
+            ])
+
+            predicted = np.array([
+                oof_predictions[model_name][str(p)][j]
+                for p in patients
+            ])
+
+            model_metrics = calculate_metrics(actual, predicted)
+
+            metrics.append({
+                "model": model_name,
+                "pathway": pathway,
+                **model_metrics
+            })
 
     metrics_df = pd.DataFrame(metrics)
     fold_metrics_df = pd.DataFrame(fold_metrics)
-    history_df = pd.DataFrame(history)
+    best_params_df = pd.DataFrame(best_params)
+
+    # --------------------------------------------------
+    # COLLECT PREDICTIONS
+    # --------------------------------------------------
 
     predictions_df = pd.DataFrame({
         "patient": patients
     })
+
     for j, pathway in enumerate(target_pathway_names):
+
         predictions_df[f"{pathway}_actual"] = [
-            oof_actuals[str(p)][j] for p in patients
+            oof_actuals[str(p)][j]
+            for p in patients
         ]
-        predictions_df[f"{pathway}_predicted"] = [
-            oof_predictions[str(p)][j] for p in patients
-        ]
+
+        for model_name in model_names:
+
+            predictions_df[
+                f"{pathway}_{model_name}_predicted"
+            ] = [
+                oof_predictions[model_name][str(p)][j]
+                for p in patients
+            ]
+
+    # --------------------------------------------------
+    # PRINT RESULTS
+    # --------------------------------------------------
+
     print("\nOverall out-of-fold metrics:")
     print(metrics_df.to_string(index=False))
 
     print("\nMetrics by fold:")
     print(fold_metrics_df.to_string(index=False))
 
-    # ---------------- Prediction vs actual plots ----------------
-    fig, axes = plt.subplots(2, 2, figsize=(12, 10))
-    axes = axes.flatten()
+    print("\nBest hyperparameters:")
+    print(best_params_df.to_string(index=False))
 
-    for j, pathway in enumerate(target_pathway_names):
-        actual = np.array([
-            oof_actuals[str(p)][j] for p in patients
-        ])
-        predicted = np.array([
-            oof_predictions[str(p)][j] for p in patients
-        ])
-        axes[j].scatter(actual, predicted, alpha=0.8)
+    # --------------------------------------------------
+    # PLOT PREDICTIONS
+    # --------------------------------------------------
 
-        low = min(actual.min(), predicted.min())
-        high = max(actual.max(), predicted.max())
+    n_pathways = len(target_pathway_names)
 
-        axes[j].plot(
-            [low, high], [low, high],
-            linestyle="--"
-        )
+    fig, axes = plt.subplots(
+        len(model_names),
+        n_pathways,
+        figsize=(5 * n_pathways, 4 * len(model_names)),
+        squeeze=False
+    )
 
-        axes[j].set_title(
-            pathway.replace("REACTOME_", "").replace("_", " ")
-        )
-        axes[j].set_xlabel("Actual tissue pathway score")
-        axes[j].set_ylabel("Predicted tissue pathway score")
+    for row, model_name in enumerate(model_names):
 
-        axes[j].text(
-            0.05, 0.95,
-            f"MAE = {metrics_df.loc[j, 'MAE']:.3f}\n"
-            f"RMSE = {metrics_df.loc[j, 'RMSE']:.3f}\n"
-            f"R² = {metrics_df.loc[j, 'R2']:.3f}",
-            transform=axes[j].transAxes,
-            va="top"
-        )
+        for j, pathway in enumerate(target_pathway_names):
+
+            actual = np.array([
+                oof_actuals[str(p)][j]
+                for p in patients
+            ])
+
+            predicted = np.array([
+                oof_predictions[model_name][str(p)][j]
+                for p in patients
+            ])
+
+            ax = axes[row, j]
+
+            ax.scatter(actual, predicted, alpha=0.8)
+
+            low = min(actual.min(), predicted.min())
+            high = max(actual.max(), predicted.max())
+
+            ax.plot(
+                [low, high],
+                [low, high],
+                linestyle="--"
+            )
+
+            result = metrics_df[
+                (metrics_df["model"] == model_name) &
+                (metrics_df["pathway"] == pathway)
+            ].iloc[0]
+
+            ax.set_title(
+                f"{model_name}\n"
+                f"{pathway.replace('REACTOME_', '').replace('_', ' ')}"
+            )
+
+            ax.set_xlabel("Actual tissue pathway score")
+            ax.set_ylabel("Predicted tissue pathway score")
+
+            ax.text(
+                0.05, 0.95,
+                f"MAE = {result['MAE']:.3f}\n"
+                f"RMSE = {result['RMSE']:.3f}\n"
+                f"R² = {result['R2']:.3f}",
+                transform=ax.transAxes,
+                va="top"
+            )
 
     plt.tight_layout()
     plt.show()
 
-    for j, pathway in enumerate(target_pathway_names):
+    return (
+        metrics_df,
+        fold_metrics_df,
+        predictions_df,
+        best_params_df
+    )
+def training_loop():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    all_metrics = []
+    all_fold_metrics = []
+    all_history = []
+
+    # Store predictions for all pathways
+    predictions_df = pd.DataFrame({
+        "patient": patients
+    })
+
+    for pathway_name in target_pathway_names:
+        print(f"\n{'#' * 70}")
+        print(f"TARGET PATHWAY: {pathway_name}")
+        print(f"{'#' * 70}")
+        # Collect predictions once per patient, out of fold
+        oof_predictions = {}
+        oof_actuals = {}
+        fold_metrics = []
+        history = []
+
+        for fold in range(5):
+            split = fold_splits[str(fold)]
+
+            print(f"\nFold {fold}/5")
+
+            train_losses = []
+            val_losses = []
+            train_patients = [
+                p for p in split["train_patients"]
+                if p in patients
+            ]
+
+            val_patients = [
+                p for p in split["val_patients"]
+                if p in patients
+            ]
+            print(
+                f"Fold {fold}: train={len(train_patients)}, "
+                f"val={len(val_patients)}"
+            )
+
+            train_dataset = GetData(
+                train_patients,
+                tissue_dict,
+                target_pathway_scores[[pathway_name]]
+            )
+
+            val_dataset = GetData(
+                val_patients,
+                tissue_dict,
+               target_pathway_scores[[pathway_name]]
+            )
+
+            train_loader = DataLoader(
+                train_dataset,
+                batch_size=16,
+                shuffle=True,
+                drop_last=False
+            )
+
+            val_loader = DataLoader(
+                val_dataset,
+                batch_size=16,
+                shuffle=False,
+                drop_last=False
+            )
+            tissue_encoder = GraphEncoder_Tissue()
+            tissue_encoder.load_state_dict(
+                torch.load(
+                    f'best_tissue_encoder_{fold}.pt',
+                    map_location=device,
+                    weights_only=True
+                )
+            )
+
+            # projector = ProjectionHead_Shared()
+            # projector.load_state_dict(
+            #     torch.load(
+            #         f'best_shared_projector_{fold}.pt',
+            #         map_location=device,
+            #         weights_only=True
+            #     )
+            # )
+
+            predictor = Tissue_Pathway_Predictor(tissue_encoder).to(device)
+
+            criterion = nn.MSELoss()
+
+            # optimizer = torch.optim.Adam(predictor.predictor.parameters(), lr=1e-4)
+            optimizer = torch.optim.AdamW([
+                {
+                    "params": predictor.encoder.conv2.parameters(),
+                    "lr": 1e-5
+                },
+                {
+                    "params": predictor.predictor.parameters(),
+                    "lr": 1e-4
+                }
+            ], weight_decay=3e-5)
+            scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+                optimizer,
+                mode="min",
+                factor=0.5,
+                patience=3
+            )
+
+            epochs = 60
+            best_val_loss = float("inf")
+            best_val_preds = None
+            best_val_targets = None
+            best_val_ids = None
+
+            for epoch in range(epochs):
+                train_batch_losses = []
+                predictor.train()
+                for tissue, patient, target in train_loader:
+                    optimizer.zero_grad()
+
+                    pred = predictor(tissue)
+
+                    pred = pred.reshape_as(target)
+
+
+                    loss = criterion(pred, target)
+                    loss.backward()
+
+                    optimizer.step()
+                    train_batch_losses.append(loss.item())
+
+                epoch_train_loss = float(np.mean(train_batch_losses))
+                train_losses.append(epoch_train_loss)
+
+
+                ##### Validation
+
+                predictor.eval()
+                val_batch_losses = []
+                val_preds = []
+                val_targets = []
+                val_ids = []
+                with torch.no_grad():
+                    for tissue, patient_ids, target in val_loader:
+                        pred = predictor(tissue).reshape_as(target)
+                        # print(f'Val Pred shape: {pred.shape}')
+                        # print(f'Val Target shape: {target.shape}')
+
+                        val_batch_losses.append(
+                            criterion(pred, target).item()
+                        )
+
+                        val_preds.append(pred.cpu().numpy())
+                        val_targets.append(target.cpu().numpy())
+                        val_ids.extend(list(patient_ids))
+
+                    val_preds_np = np.concatenate(val_preds, axis=0)
+                    val_targets_np = np.concatenate(val_targets, axis=0)
+                    epoch_val_loss = float(np.mean(val_batch_losses))
+
+                    scheduler.step(epoch_val_loss)
+
+                    # Save best model using validation loss
+                    if epoch_val_loss < best_val_loss:
+                        best_val_loss = epoch_val_loss
+
+                        # Save validation predictions from this best epoch
+                        best_val_preds = np.concatenate(val_preds, axis=0)
+                        best_val_targets = np.concatenate(val_targets, axis=0)
+                        best_val_ids = list(val_ids)
+
+                    history.append({
+                        "pathway": pathway_name,
+                        "fold": fold,
+                        "epoch": epoch + 1,
+                        "train_loss": epoch_train_loss,
+                        "val_loss": epoch_val_loss,
+                        "lr": optimizer.param_groups[0]["lr"]
+                    })
+
+                    if (epoch + 1) % 10 == 0 or epoch == 0:
+                        print(
+                            f"Epoch {epoch + 1:03d}/{epochs} | "
+                            f"Train MSE: {epoch_train_loss:.4f} | "
+                            f"Val MSE: {epoch_val_loss:.4f} | "
+                            f"LR: {optimizer.param_groups[0]['lr']:.2e}"
+
+                            )
+                        # val_targets_np = np.concatenate(val_targets, axis=0)
+                        # val_preds_np = np.concatenate(val_preds, axis=0)
+
+
+            print(f"Best validation MSE: {best_val_loss:.4f}")
+            #
+
+            for patient, actual, prediction in zip(
+                    best_val_ids,
+                    best_val_targets,
+                    best_val_preds
+            ):
+                key = str(patient)
+
+                oof_actuals[key] = float(actual[0])
+                oof_predictions[key] = float(prediction[0])
+
+                # --------------------------------------------------
+                # FOLD-LEVEL METRICS
+                # --------------------------------------------------
+
+            y_true = best_val_targets[:, 0]
+            y_pred = best_val_preds[:, 0]
+
+            fold_result = {
+                "pathway": pathway_name,
+                "fold": fold,
+                "MAE": mean_absolute_error(y_true, y_pred),
+                "RMSE": np.sqrt(
+                    mean_squared_error(y_true, y_pred)
+                ),
+                "MSE": mean_squared_error(y_true, y_pred),
+                "R2": r2_score(y_true, y_pred)
+            }
+
+            fold_metrics.append(fold_result)
+
+            print(
+                f"Fold {fold} | "
+                f"MAE: {fold_result['MAE']:.4f} | "
+                f"RMSE: {fold_result['RMSE']:.4f} | "
+                f"R2: {fold_result['R2']:.4f}"
+            )
+
+            # ==================================================
+            # OVERALL OUT-OF-FOLD METRICS
+            # ==================================================
+
         actual = np.array([
-            oof_actuals[str(p)][j] for p in patients
+            oof_actuals[str(p)]
+            for p in patients
         ])
+
         predicted = np.array([
-            oof_predictions[str(p)][j] for p in patients
+            oof_predictions[str(p)]
+            for p in patients
         ])
 
-        print(f"\n{pathway}")
-        print(f"Actual mean: {actual.mean():.4f}")
-        print(f"Actual SD:   {actual.std(ddof=1):.4f}")
-        print(f"Actual range: {actual.min():.4f} to {actual.max():.4f}")
-        print(f"Prediction SD: {predicted.std(ddof=1):.4f}")
-        print(f"MAE:         {mean_absolute_error(actual, predicted):.4f}")
-        print(f"R2:          {r2_score(actual, predicted):.4f}")
+        overall_result = {
+            "pathway": pathway_name,
+            "MAE": mean_absolute_error(actual, predicted),
+            "RMSE": np.sqrt(
+                mean_squared_error(actual, predicted)
+            ),
+            "MSE": mean_squared_error(actual, predicted),
+            "R2": r2_score(actual, predicted)
+        }
 
-    return metrics_df, fold_metrics_df, predictions_df, history_df
+        all_metrics.append(overall_result)
+        all_fold_metrics.extend(fold_metrics)
+        all_history.extend(history)
+
+        # --------------------------------------------------
+        # STORE PREDICTIONS
+        # --------------------------------------------------
+
+        predictions_df[f"{pathway_name}_actual"] = [
+            oof_actuals[str(p)]
+            for p in patients
+        ]
+
+        predictions_df[f"{pathway_name}_predicted"] = [
+            oof_predictions[str(p)]
+            for p in patients
+        ]
+
+        # --------------------------------------------------
+        # PRINT RESULTS
+        # --------------------------------------------------
+
+        print("\nOverall OOF results:")
+        print(pd.DataFrame([overall_result]).to_string(index=False))
+
+        print("\nMetrics by fold:")
+        print(pd.DataFrame(fold_metrics).to_string(index=False))
+
+        # --------------------------------------------------
+        # PLOT PREDICTIONS
+        # --------------------------------------------------
+
+        plt.figure(figsize=(6, 6))
+
+        plt.scatter(actual, predicted, alpha=0.8)
+
+        low = min(actual.min(), predicted.min())
+        high = max(actual.max(), predicted.max())
+
+        plt.plot(
+            [low, high],
+            [low, high],
+            linestyle="--"
+        )
+
+        plt.xlabel("Actual tissue pathway score")
+        plt.ylabel("Predicted tissue pathway score")
+
+        plt.title(
+            pathway_name.replace("REACTOME_", "").replace("_", " ")
+        )
+
+        plt.text(
+            0.05, 0.95,
+            f"MAE = {overall_result['MAE']:.3f}\n"
+            f"RMSE = {overall_result['RMSE']:.3f}\n"
+            f"R² = {overall_result['R2']:.3f}",
+            transform=plt.gca().transAxes,
+            va="top"
+        )
+
+        plt.tight_layout()
+        plt.show()
+
+        print(f"\nFinished pathway: {pathway_name}")
+
+        # ==================================================
+        # COMBINE RESULTS FROM ALL PATHWAYS
+        # ==================================================
+
+    metrics_df = pd.DataFrame(all_metrics)
+    fold_metrics_df = pd.DataFrame(all_fold_metrics)
+    history_df = pd.DataFrame(all_history)
+
+    print("\n" + "=" * 70)
+    print("FINAL RESULTS: ALL PATHWAYS")
+    print("=" * 70)
+
+    print(metrics_df.to_string(index=False))
+
+    return (
+        metrics_df,
+        fold_metrics_df,
+        predictions_df,
+        history_df
+    )
 
 
 metrics_df, fold_metrics_df, predictions_df, history_df = training_loop()
-
+#
