@@ -26,46 +26,13 @@ from sklearn.metrics import (
 
 from scipy.stats import pearsonr, spearmanr
 
-from pathway_prediction import tissue_pathway_scores
-
 tissue_data = pd.read_excel('PR80_30/tissue_data_imputed_30.xlsx')
 plasma_data = pd.read_excel('PR80_30/plasma_data_imputed_30.xlsx')
 
 plasma_expression = plasma_data.set_index("Genes")
-# plasma_z = (
-#     plasma_expression
-#     .sub(plasma_expression.mean(axis=1), axis=0)
-#     .div(plasma_expression.std(axis=1), axis=0)
-# )
 
 tissue_expression = tissue_data.set_index("Genes")
-# tissue_z = (
-#     tissue_expression
-#     .sub(tissue_expression.mean(axis=1), axis=0)
-#     .div(tissue_expression.std(axis=1), axis=0)
-# )
-# print(f'Plasma shape: {plasma_data.shape}')
-# print(f'Tissue shape: {tissue_data.shape}')
-#
-# print(f'Plasma shape: {plasma_z.shape}')
-# print(f'Tissue shape: {tissue_z.shape}')
-# patients = plasma_data.columns[1:]
-# print(patients)
-# tissue_dict = {
-#     patient: torch.tensor(
-#         tissue_z[patient].values,
-#         dtype=torch.float32
-#     )
-#     for patient in patients
-# }
-#
-# plasma_dict = {
-#     patient: torch.tensor(
-#         plasma_z[patient].values,
-#         dtype=torch.float32
-#     )
-#     for patient in patients
-# }
+
 ##Load tissue pathway scores and select targets
 tissue_pathway_scores = pd.read_csv('PR80_30/tissue_pathway_scores.csv')
 target_pathway_names = ['REACTOME_EXTRACELLULAR_MATRIX_ORGANIZATION', 'REACTOME_DEGRADATION_OF_THE_EXTRACELLULAR_MATRIX', 'REACTOME_INTEGRIN_CELL_SURFACE_INTERACTIONS',
@@ -281,7 +248,7 @@ def calculate_metrics(y_true, y_pred):
 
     return results
 
-X = X_tissue  # Change to X_plasma for plasma -> tissue
+X = X_plasma  # Change to X_plasma for plasma -> tissue
 
 all_predictions = []
 all_metrics = []
@@ -291,7 +258,7 @@ for pathway_name in target_pathway_names:
     print(f"\n{'#' * 70}")
     print(f"TARGET PATHWAY: {pathway_name}")
     print(f"{'#' * 70}")
-    Y = tissue_pathway_scores[pathway_name]
+    Y = tissue_pathway_scores[[pathway_name]]
 
 
     # Inner CV is used only for hyperparameter tuning
@@ -438,17 +405,15 @@ for pathway_name in target_pathway_names:
                 predictions
             )
 
-
-
             all_metrics.append({
                 "model": model_name,
                 "fold": fold,
                 "pathway": pathway_name,
-                "R2": metrics["R2"][j],
-                "RMSE": metrics["RMSE"][j],
-                "MAE": metrics["MAE"][j],
-                "Pearson": metrics["Pearson"][j],
-                "Spearman": metrics["Spearman"][j]
+                "R2": metrics["R2"][0],
+                "RMSE": metrics["RMSE"][0],
+                "MAE": metrics["MAE"][0],
+                "Pearson": metrics["Pearson"][0],
+                "Spearman": metrics["Spearman"][0]
             })
 
             # ------------------------------------------------
@@ -514,7 +479,7 @@ for (model_name, pathway), group in predictions_df.groupby(
 pooled_metrics_df = pd.DataFrame(pooled_results)
 
 print("\nPOOLED OUT-OF-FOLD PERFORMANCE")
-print(pooled_metrics_df.round(3))
+print(pooled_metrics_df.round(3).head(10))
 
 
 # --------------------------------------------------------
@@ -522,26 +487,26 @@ print(pooled_metrics_df.round(3))
 # --------------------------------------------------------
 
 predictions_df.to_csv(
-    "tissue_pathway_oof_predictions.csv",
+    "tissue_pathway_oof_predictions_PLASMA.csv",
     index=False
 )
 
 metrics_df.to_csv(
-    "tissue_pathway_fold_metrics.csv",
+    "tissue_pathway_fold_metrics_PLASMA.csv",
     index=False
 )
 
 best_params_df.to_csv(
-    "tissue_pathway_best_parameters.csv",
+    "tissue_pathway_best_parameters_PLASMA.csv",
     index=False
 )
 
 summary.to_csv(
-    "tissue_pathway_performance_summary.csv"
+    "tissue_pathway_performance_summary_PLASMA.csv"
 )
 
 pooled_metrics_df.to_csv(
-    "tissue_pathway_pooled_metrics.csv",
+    "tissue_pathway_pooled_metrics_PLASMA.csv",
     index=False
 )
 
